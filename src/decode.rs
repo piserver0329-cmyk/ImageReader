@@ -11,27 +11,27 @@ use std::io::Cursor;
 
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 use rayon::prelude::*;
-use zxingcpp::{BarcodeFormat, BarcodeReader, ImageFormat, ImageView};
+use zxingcpp::{BarcodeFormat, BarcodeFormats, BarcodeReader, ImageFormat, ImageView};
 
 use crate::config::Config;
 use crate::detect::locate_barcode;
 use crate::imaging::{Filter, Gray, autocontrast, resize, rgb_to_l, rotate, unsharp_mask};
 
-const FORMATS: [BarcodeFormat; 13] = [
-    BarcodeFormat::Code39,
-    BarcodeFormat::Code128,
-    BarcodeFormat::Code93,
-    BarcodeFormat::ITF,
-    BarcodeFormat::Codabar,
-    BarcodeFormat::EAN13,
-    BarcodeFormat::EAN8,
-    BarcodeFormat::UPCA,
-    BarcodeFormat::UPCE,
-    BarcodeFormat::QRCode,
-    BarcodeFormat::DataMatrix,
-    BarcodeFormat::PDF417,
-    BarcodeFormat::Aztec,
-];
+fn formats() -> BarcodeFormats {
+    BarcodeFormat::Code39
+        | BarcodeFormat::Code128
+        | BarcodeFormat::Code93
+        | BarcodeFormat::ITF
+        | BarcodeFormat::Codabar
+        | BarcodeFormat::EAN13
+        | BarcodeFormat::EAN8
+        | BarcodeFormat::UPCA
+        | BarcodeFormat::UPCE
+        | BarcodeFormat::QRCode
+        | BarcodeFormat::DataMatrix
+        | BarcodeFormat::PDF417
+        | BarcodeFormat::Aztec
+}
 
 
 #[derive(Debug, Clone)]
@@ -123,7 +123,7 @@ pub fn prep(raw: &[u8], cfg: &Config) -> Result<Gray, DecodeError> {
 // ---------------------------------------------------------------- zxing
 
 thread_local! {
-    static READER: BarcodeReader = zxingcpp::read().formats(FORMATS);
+    static READER: BarcodeReader = zxingcpp::read().formats(formats());
 }
 
 fn read(img: &Gray) -> Option<Vec<Found>> {
@@ -142,7 +142,7 @@ fn read(img: &Gray) -> Option<Vec<Found>> {
                     Found {
                         text: b.text(),
                         format: format!("BarcodeFormat.{:?}", b.format()),
-                        orientation: b.rotation(),
+                        orientation: b.orientation(),
                         position: [
                             [p.top_left.x, p.top_left.y],
                             [p.top_right.x, p.top_right.y],

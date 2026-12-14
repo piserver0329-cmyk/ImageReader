@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
-zxing-cpp = { version = "0.5.6", features = ["bundled"] }
+zxing-cpp = { version = "=0.4.1", features = ["bundled"] }
 image = { version = "0.25", default-features = false, features = ["rayon", "jpeg", "png", "webp", "gif", "bmp", "tiff", "pnm", "ico", "tga", "qoi"] }
 fast_image_resize = { version = "6", features = ["rayon"] }
 rayon = "1.12"

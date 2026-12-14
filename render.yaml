@@ -3,7 +3,7 @@ services:
     name: barcode-decoder
     runtime: rust
     plan: free
-    buildCommand: ./render-build.sh
+    buildCommand: bash render-build.sh
     startCommand: ./target/release/image-reader
     healthCheckPath: /health
     envVars:
