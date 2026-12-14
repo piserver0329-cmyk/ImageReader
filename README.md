@@ -4,8 +4,15 @@ Barcode-decoding HTTP service in Rust (port of the original Flask app, kept in `
 
 ## API (unchanged)
 - `GET /health` → `{"status":"ok"}` (no auth)
-- `POST /decode` — multipart field `image`, or the raw image as the request body.
+- `POST /decode` — send the image in any of these ways:
+  - form-data field `image` as a **file** (raw bytes) or as **text** holding base64
+  - JSON `{"image": "<base64>"}` (a `data:image/...;base64,` prefix is fine)
+  - `Content-Type: text/plain` body holding base64
+  - the raw image bytes as the request body
+
   Header `X-API-Key` is required when `API_KEY` is set.
+
+Postman with base64: Body → raw → JSON → `{"image": "iVBORw0KGgo..."}`.
 
 ## Build & run locally
 Needs Rust, a C++ compiler and cmake (for the bundled zxing-cpp).

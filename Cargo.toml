@@ -23,6 +23,7 @@ mimalloc = { version = "0.1", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 subtle = "2.6"
+base64 = "0.23"
 
 [profile.release]
 opt-level = 3

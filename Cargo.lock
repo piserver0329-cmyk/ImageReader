@@ -965,6 +965,7 @@ name = "image-reader"
 version = "1.0.0"
 dependencies = [
  "axum",
+ "base64",
  "fast_image_resize",
  "image",
  "mimalloc",

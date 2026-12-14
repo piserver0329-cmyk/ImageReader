@@ -2,7 +2,8 @@
 //!
 //! Routes (same contract as before):
 //!   GET  /health  -> {"status": "ok"}           (no auth)
-//!   POST /decode  -> multipart field `image`, or the raw request body
+//!   POST /decode  -> multipart field `image` (file or base64 text),
+//!                    JSON {"image": "<base64>"}, base64 text/plain, or the raw body
 
 mod config;
 mod decode;
@@ -58,24 +59,64 @@ async fn health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
-/// Multipart field `image` if the request is multipart, otherwise the raw body.
+/// Decodes a base64 image string: optional `data:<mime>;base64,` prefix,
+/// embedded whitespace/newlines, standard or URL-safe alphabet, padded or not.
+fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
+    use base64::Engine;
+    use base64::alphabet;
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    let mut s = input.trim_ascii();
+    if s.len() >= 5 && s[..5].eq_ignore_ascii_case(b"data:") {
+        let comma = s.iter().position(|&c| c == b',')?;
+        s = &s[comma + 1..];
+    }
+    let clean: Vec<u8> = s.iter().copied().filter(|c| !c.is_ascii_whitespace()).collect();
+    if clean.is_empty() {
+        return None;
+    }
+    let cfg = GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent);
+    GeneralPurpose::new(&alphabet::STANDARD, cfg)
+        .decode(&clean)
+        .or_else(|_| GeneralPurpose::new(&alphabet::URL_SAFE, cfg).decode(&clean))
+        .ok()
+}
+
+fn bad_base64() -> Response {
+    err(StatusCode::BAD_REQUEST, "image is not valid base64")
+}
+
+/// Accepted inputs:
+/// - multipart/form-data field `image`: a file (raw bytes), or text holding base64
+/// - application/json `{"image": "<base64 or data URL>"}`
+/// - text/plain body holding base64
+/// - anything else: the raw request body is the image
 async fn read_image(st: &Shared, req: Request) -> Result<Bytes, Response> {
     let too_large = || err(StatusCode::PAYLOAD_TOO_LARGE, "request too large");
-    let is_multipart = req
+    let ct = req
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
-    if is_multipart {
+        .map(|v| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    // base64 is 4/3 the size of the bytes it encodes
+    let b64_limit = st.cfg.max_upload_bytes / 3 * 4 + 64 * 1024;
+
+    if ct.starts_with("multipart/form-data") {
         let mut mp = Multipart::from_request(req, st)
             .await
             .map_err(|e| err(StatusCode::BAD_REQUEST, e.body_text()))?;
         loop {
             match mp.next_field().await {
                 Ok(Some(f)) if f.name() == Some("image") => {
-                    return f.bytes().await.map_err(|e| {
+                    let is_file = f.file_name().is_some();
+                    let data = f.bytes().await.map_err(|e| {
                         if e.status() == StatusCode::PAYLOAD_TOO_LARGE { too_large() } else { err(e.status(), e.body_text()) }
-                    });
+                    })?;
+                    if is_file {
+                        return Ok(data);
+                    }
+                    // A text field: base64 if it decodes, otherwise take it as-is.
+                    return Ok(decode_base64(&data).map(Bytes::from).unwrap_or(data));
                 }
                 Ok(Some(_)) => continue,
                 Ok(None) => return Ok(Bytes::new()),
@@ -84,6 +125,25 @@ async fn read_image(st: &Shared, req: Request) -> Result<Bytes, Response> {
             }
         }
     }
+
+    if ct.starts_with("application/json") {
+        let body = axum::body::to_bytes(req.into_body(), b64_limit).await.map_err(|_| too_large())?;
+        let v: Value = serde_json::from_slice(&body).map_err(|_| err(StatusCode::BAD_REQUEST, "invalid JSON body"))?;
+        let s = v
+            .get("image")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err(StatusCode::BAD_REQUEST, "JSON body needs an \"image\" field with a base64 string"))?;
+        return decode_base64(s.as_bytes()).map(Bytes::from).ok_or_else(bad_base64);
+    }
+
+    if ct.starts_with("text/plain") {
+        let body = axum::body::to_bytes(req.into_body(), b64_limit).await.map_err(|_| too_large())?;
+        if body.trim_ascii().is_empty() {
+            return Ok(Bytes::new());
+        }
+        return decode_base64(&body).map(Bytes::from).ok_or_else(bad_base64);
+    }
+
     axum::body::to_bytes(req.into_body(), st.cfg.max_upload_bytes)
         .await
         .map_err(|_| too_large())
