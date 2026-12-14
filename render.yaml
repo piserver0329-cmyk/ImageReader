@@ -1,12 +1,17 @@
 services:
   - type: web
     name: barcode-decoder
-    runtime: python
+    runtime: rust
     plan: free
-    buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app --workers 1 --threads 2 --timeout 60 --max-requests 500 --max-requests-jitter 50
+    buildCommand: ./render-build.sh
+    startCommand: ./target/release/image-reader
+    healthCheckPath: /health
     envVars:
       - key: API_KEY
         generateValue: true
       - key: MAX_DIMENSION
         value: "3500"
+      - key: MAX_CONCURRENT
+        value: "2"
+      - key: DECODE_MEM_BUDGET_MB
+        value: "192"

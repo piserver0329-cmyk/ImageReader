@@ -1,0 +1,214 @@
+//! Barcode decoding HTTP service: Rust port of the original Flask `app.py`.
+//!
+//! Routes (same contract as before):
+//!   GET  /health  -> {"status": "ok"}           (no auth)
+//!   POST /decode  -> multipart field `image`, or the raw request body
+
+mod config;
+mod decode;
+mod detect;
+mod imaging;
+mod ocr;
+
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State},
+    http::{StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
+
+use crate::config::Config;
+use crate::decode::{DecodeError, try_barcode};
+use crate::ocr::Ocr;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+struct AppState {
+    cfg: Config,
+    ocr: Ocr,
+    permits: Semaphore,
+}
+
+type Shared = Arc<AppState>;
+
+fn err(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+async fn auth(State(st): State<Shared>, req: Request, next: Next) -> Response {
+    if req.uri().path() != "/health" && !st.cfg.api_key.is_empty() {
+        let given = req.headers().get("X-API-Key").map(|v| v.as_bytes()).unwrap_or_default();
+        if !bool::from(given.ct_eq(st.cfg.api_key.as_bytes())) {
+            return err(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+    }
+    next.run(req).await
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+/// Multipart field `image` if the request is multipart, otherwise the raw body.
+async fn read_image(st: &Shared, req: Request) -> Result<Bytes, Response> {
+    let too_large = || err(StatusCode::PAYLOAD_TOO_LARGE, "request too large");
+    let is_multipart = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"));
+    if is_multipart {
+        let mut mp = Multipart::from_request(req, st)
+            .await
+            .map_err(|e| err(StatusCode::BAD_REQUEST, e.body_text()))?;
+        loop {
+            match mp.next_field().await {
+                Ok(Some(f)) if f.name() == Some("image") => {
+                    return f.bytes().await.map_err(|e| {
+                        if e.status() == StatusCode::PAYLOAD_TOO_LARGE { too_large() } else { err(e.status(), e.body_text()) }
+                    });
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => return Ok(Bytes::new()),
+                Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return Err(too_large()),
+                Err(e) => return Err(err(e.status(), e.body_text())),
+            }
+        }
+    }
+    axum::body::to_bytes(req.into_body(), st.cfg.max_upload_bytes)
+        .await
+        .map_err(|_| too_large())
+}
+
+async fn decode(State(st): State<Shared>, req: Request) -> Response {
+    let raw = match read_image(&st, req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    if raw.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "no image data");
+    }
+
+    let result = {
+        let _permit = st.permits.acquire().await.expect("semaphore open");
+        let (st2, raw2) = (st.clone(), raw.clone());
+        tokio::task::spawn_blocking(move || try_barcode(&raw2, &st2.cfg)).await
+    };
+    let (results, crop) = match result {
+        Ok(Ok(v)) => v,
+        Ok(Err(DecodeError::NotAnImage)) => return err(StatusCode::BAD_REQUEST, "not a valid image"),
+        Ok(Err(DecodeError::TooLarge)) => return err(StatusCode::PAYLOAD_TOO_LARGE, "image too large"),
+        Ok(Err(DecodeError::Other(e))) => {
+            tracing::error!("decode failed: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("decode failed: {e}"));
+        }
+        Err(e) => {
+            tracing::error!("decode panicked: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("decode failed: {e}"));
+        }
+    };
+    let auto_crop = crop.map(|(l, t, r, b)| json!([l, t, r, b]));
+
+    if !results.is_empty() {
+        let out: Vec<Value> = results
+            .iter()
+            .map(|r| {
+                json!({
+                    "text": r.text,
+                    "format": r.format,
+                    "orientation_deg": r.orientation,
+                    "position": {
+                        "top_left": r.position[0],
+                        "top_right": r.position[1],
+                        "bottom_right": r.position[2],
+                        "bottom_left": r.position[3],
+                    },
+                })
+            })
+            .collect();
+        return Json(json!({
+            "source": "barcode",
+            "count": out.len(),
+            "auto_crop": auto_crop,
+            "barcodes": out,
+        }))
+        .into_response();
+    }
+
+    let ocr = st.ocr.run(raw.to_vec()).await;
+    if let Some(m) = ocr.as_ref().and_then(|o| o.get("matches")).and_then(Value::as_array) {
+        if !m.is_empty() {
+            return Json(json!({
+                "source": "ocr",
+                "count": m.len(),
+                "candidates": m,
+                "ocr_text": ocr.as_ref().and_then(|o| o.get("raw_text")),
+            }))
+            .into_response();
+        }
+    }
+
+    Json(json!({
+        "source": "none",
+        "count": 0,
+        "barcodes": [],
+        "auto_crop": auto_crop,
+        "ocr": ocr,
+        "note": "no barcode decoded and no number matched",
+    }))
+    .into_response()
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+
+    let cfg = Config::from_env();
+    let ocr = match Ocr::new(cfg.ocr_api_key.clone(), &cfg.ocr_regex) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("invalid OCR_REGEX: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+        .block_on(serve(cfg, ocr));
+}
+
+async fn serve(cfg: Config, ocr: Ocr) {
+    let port = cfg.port;
+    let limit = cfg.max_upload_bytes;
+    let st: Shared = Arc::new(AppState { permits: Semaphore::new(cfg.max_concurrent), cfg, ocr });
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/decode", post(decode))
+        .layer(DefaultBodyLimit::max(limit))
+        .layer(middleware::from_fn_with_state(st.clone(), auth))
+        .with_state(st);
+
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.expect("bind");
+    tracing::info!("listening on 0.0.0.0:{port}");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await
+        .expect("server");
+}

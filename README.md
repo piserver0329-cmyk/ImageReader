@@ -1,1 +1,34 @@
 # Image Reader
+
+Barcode-decoding HTTP service in Rust (port of the original Flask app, kept in `legacy/`).
+
+## API (unchanged)
+- `GET /health` → `{"status":"ok"}` (no auth)
+- `POST /decode` — multipart field `image`, or the raw image as the request body.
+  Header `X-API-Key` is required when `API_KEY` is set.
+
+## Build & run locally
+Needs Rust, a C++ compiler and cmake (for the bundled zxing-cpp).
+
+```bash
+cargo build --release
+PORT=10000 ./target/release/image-reader
+```
+
+## Deploy on Render (native, no Docker)
+`render.yaml` uses the Rust runtime: build `./render-build.sh` (downloads cmake
+if the machine has none), start `./target/release/image-reader`.
+
+## Configuration (env vars)
+| Var | Default | Meaning |
+|---|---|---|
+| `PORT` | 10000 | listen port |
+| `API_KEY` | – | required `X-API-Key` value (empty = no auth) |
+| `OCR_API_KEY` / `OCR_REGEX` | – / `\b\d{8,12}\b` | ocr.space fallback |
+| `MAX_UPLOAD_MB` | 16 | request size limit |
+| `MAX_DIMENSION` / `MIN_DIMENSION` | 3500 / 1600 | image normalisation |
+| `DETECT_WIDTH` | 1000 | width used for barcode-region detection |
+| `MAX_CONCURRENT` | CPU count | decodes processed at once |
+| `DECODE_MEM_BUDGET_MB` | 1024 | per-request memory for parallel attempts |
+| `MAX_DECODE_PIXELS` | 12000000 | skip 2×/3× upscales larger than this (`0` = original exhaustive search) |
+| `SKIP_RIGHT_ANGLES` | true | skip explicit 90°/270° rotations (zxing's try_rotate covers them) |
