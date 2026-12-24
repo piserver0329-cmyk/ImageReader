@@ -26,6 +26,34 @@ pub struct Config {
     pub decode_time_budget_ms: u64,
     /// Run the blur-tolerant 1-D deblurring pass (DEBLUR=false to disable).
     pub deblur: bool,
+
+    // ---- WhatsApp webhook (POST /webhook) ----
+    /// Where results are POSTed (AfterImageProcess).
+    pub response_url: String,
+    /// Basic-auth credentials for the response API (set them in the
+    /// environment; never commit them).
+    pub response_api_username: String,
+    pub response_api_password: String,
+    /// The Python version sent success responses without Basic auth and
+    /// error responses with it; turn this on to authenticate both.
+    pub response_auth_on_success: bool,
+    pub graph_api_version: String,
+    /// Media lookup URL; {version} and {id} are filled in.
+    pub graph_api_url: String,
+    /// Webhook jobs processed at once (the Python ThreadPool size).
+    pub webhook_max_workers: usize,
+    /// Require X-API-Key on /webhook and /status too (off: same as Python).
+    pub webhook_require_api_key: bool,
+    /// Folder for payloads.log ("" disables the payload log).
+    pub payload_log_dir: String,
+}
+
+fn flag(key: &str, default: bool) -> bool {
+    match env::var(key).unwrap_or_default().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
 }
 
 fn num<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -49,6 +77,16 @@ impl Config {
             decode_mem_budget: num::<usize>("DECODE_MEM_BUDGET_MB", 1024) * 1024 * 1024,
             max_decode_pixels: num("MAX_DECODE_PIXELS", 12_000_000),
             decode_time_budget_ms: num("DECODE_TIME_BUDGET_MS", 8000),
+            response_url: env::var("RESPONSE_URL")
+                .unwrap_or_else(|_| "https://spine.elpizoenterprise.com/API/AfterImageProcess".to_string()),
+            response_api_username: env::var("RESPONSE_API_USERNAME").unwrap_or_default(),
+            response_api_password: env::var("RESPONSE_API_PASSWORD").unwrap_or_default(),
+            response_auth_on_success: flag("RESPONSE_AUTH_ON_SUCCESS", false),
+            graph_api_version: env::var("GRAPH_API_VERSION").unwrap_or_else(|_| "v21.0".to_string()),
+            graph_api_url: env::var("GRAPH_API_URL").unwrap_or_else(|_| "https://graph.facebook.com/{version}/{id}".to_string()),
+            webhook_max_workers: num("WEBHOOK_MAX_WORKERS", 10).max(1),
+            webhook_require_api_key: flag("WEBHOOK_REQUIRE_API_KEY", false),
+            payload_log_dir: env::var("PAYLOAD_LOG_DIR").unwrap_or_else(|_| "logs".to_string()),
             deblur: !matches!(
                 env::var("DEBLUR").unwrap_or_default().to_ascii_lowercase().as_str(),
                 "0" | "false" | "no" | "off"

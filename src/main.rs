@@ -5,6 +5,8 @@
 //!   GET  /health  -> {"status": "ok"}           (no auth)
 //!   POST /decode  -> multipart field `image` (file or base64 text),
 //!                    JSON {"image": "<base64>"}, base64 text/plain, or the raw body
+//!   POST /webhook -> WhatsApp image webhook (see webhook.rs)
+//!   GET  /status/{message_id} -> progress of a webhook request
 
 mod config;
 mod decode;
@@ -12,6 +14,7 @@ mod detect;
 mod imaging;
 mod ocr;
 mod profile;
+mod webhook;
 
 use std::sync::Arc;
 
@@ -40,6 +43,10 @@ struct AppState {
     cfg: Config,
     ocr: Ocr,
     permits: Semaphore,
+    http: reqwest::Client,
+    records: webhook::Records,
+    webhook_slots: Semaphore,
+    payload_log: webhook::PayloadLog,
 }
 
 type Shared = Arc<AppState>;
@@ -49,7 +56,9 @@ fn err(status: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 async fn auth(State(st): State<Shared>, req: Request, next: Next) -> Response {
-    let public = matches!(req.uri().path(), "/" | "/health");
+    let path = req.uri().path();
+    let webhook_path = path == "/webhook" || path.starts_with("/status/");
+    let public = matches!(path, "/" | "/health") || (webhook_path && !st.cfg.webhook_require_api_key);
     if !public && !st.cfg.api_key.is_empty() {
         let given = req.headers().get("X-API-Key").map(|v| v.as_bytes()).unwrap_or_default();
         if !bool::from(given.ct_eq(st.cfg.api_key.as_bytes())) {
@@ -296,12 +305,28 @@ async fn serve(cfg: Config, ocr: Ocr) {
     spawn_keep_alive();
     let port = cfg.port;
     let limit = cfg.max_upload_bytes;
-    let st: Shared = Arc::new(AppState { permits: Semaphore::new(cfg.max_concurrent), cfg, ocr });
+    let st: Shared = Arc::new(AppState {
+        permits: Semaphore::new(cfg.max_concurrent),
+        http: reqwest::Client::builder().build().expect("http client"),
+        records: Default::default(),
+        webhook_slots: Semaphore::new(cfg.webhook_max_workers),
+        payload_log: webhook::PayloadLog::new(&cfg.payload_log_dir),
+        cfg,
+        ocr,
+    });
+    tracing::info!(
+        "webhook: {} workers, results to {}, payload log: {}",
+        st.cfg.webhook_max_workers,
+        st.cfg.response_url,
+        if st.cfg.payload_log_dir.is_empty() { "off".to_string() } else { format!("{}/payloads.log", st.cfg.payload_log_dir) }
+    );
 
     let app = Router::new()
         .route("/", get(index))
         .route("/health", get(health))
         .route("/decode", post(decode))
+        .route("/webhook", post(webhook::webhook))
+        .route("/status/{message_id}", get(webhook::status))
         .layer(DefaultBodyLimit::max(limit))
         .layer(middleware::from_fn_with_state(st.clone(), auth))
         // Outermost: answers CORS preflights before auth and adds CORS headers

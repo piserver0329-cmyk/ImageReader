@@ -19,3 +19,12 @@ services:
         value: "2"
       - key: DECODE_MEM_BUDGET_MB
         value: "192"
+      # WhatsApp webhook (POST /webhook)
+      - key: RESPONSE_URL
+        value: "https://spine.elpizoenterprise.com/API/AfterImageProcess"
+      - key: RESPONSE_API_USERNAME
+        sync: false
+      - key: RESPONSE_API_PASSWORD
+        sync: false
+      - key: WEBHOOK_MAX_WORKERS
+        value: "10"
