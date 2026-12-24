@@ -24,6 +24,8 @@ pub struct Config {
     /// Wall-clock cap for the exhaustive search after the quick reads fail
     /// (0 = no cap). Keeps "no barcode" answers fast on small CPUs.
     pub decode_time_budget_ms: u64,
+    /// Run the blur-tolerant 1-D deblurring pass (DEBLUR=false to disable).
+    pub deblur: bool,
 }
 
 fn num<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -47,6 +49,10 @@ impl Config {
             decode_mem_budget: num::<usize>("DECODE_MEM_BUDGET_MB", 1024) * 1024 * 1024,
             max_decode_pixels: num("MAX_DECODE_PIXELS", 12_000_000),
             decode_time_budget_ms: num("DECODE_TIME_BUDGET_MS", 8000),
+            deblur: !matches!(
+                env::var("DEBLUR").unwrap_or_default().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            ),
             skip_right_angles: !matches!(
                 env::var("SKIP_RIGHT_ANGLES").unwrap_or_default().to_ascii_lowercase().as_str(),
                 "0" | "false" | "no" | "off"

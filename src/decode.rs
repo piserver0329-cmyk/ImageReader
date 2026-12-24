@@ -179,7 +179,7 @@ thread_local! {
     static READER: BarcodeReader = zxingcpp::read().formats(formats());
 }
 
-fn read(img: &Gray) -> Option<Vec<Found>> {
+pub(crate) fn read(img: &Gray) -> Option<Vec<Found>> {
     if img.w == 0 || img.h == 0 {
         return None;
     }
@@ -358,6 +358,18 @@ pub fn try_barcode(raw: &[u8], cfg: &Config) -> Result<(Vec<Found>, Option<CropB
     tracing::debug!(ms = ms(t3), hit = r.is_some(), "full plain read");
     if let Some(r) = r {
         return Ok((r, None));
+    }
+    // Blur-tolerant 1-D pass: cheap, and it rescues blurry linear barcodes
+    // that no amount of re-scanning the raw pixels would decode.
+    if cfg.deblur {
+        let t4 = Instant::now();
+        // Whole image: on blurry photos the auto-crop is often far too tight,
+        // and the pass finds the bar band by itself.
+        let r = crate::profile::decode_blurred(&base, &read, deadline);
+        tracing::debug!(ms = ms(t4), hit = r.is_some(), "deblur pass");
+        if let Some(r) = r {
+            return Ok((r, None));
+        }
     }
     if let Some((b, c)) = &crop {
         let res = decode_variants(c, cfg, deadline);

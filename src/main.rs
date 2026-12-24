@@ -11,6 +11,7 @@ mod decode;
 mod detect;
 mod imaging;
 mod ocr;
+mod profile;
 
 use std::sync::Arc;
 
