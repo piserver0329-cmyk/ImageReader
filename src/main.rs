@@ -1,6 +1,7 @@
 //! Barcode decoding HTTP service: Rust port of the original Flask `app.py`.
 //!
 //! Routes (same contract as before):
+//!   GET  /        -> browser upload page        (no auth)
 //!   GET  /health  -> {"status": "ok"}           (no auth)
 //!   POST /decode  -> multipart field `image` (file or base64 text),
 //!                    JSON {"image": "<base64>"}, base64 text/plain, or the raw body
@@ -19,12 +20,13 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
+use tower_http::cors::{Any, CorsLayer};
 
 use crate::config::Config;
 use crate::decode::{DecodeError, try_barcode};
@@ -46,13 +48,19 @@ fn err(status: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 async fn auth(State(st): State<Shared>, req: Request, next: Next) -> Response {
-    if req.uri().path() != "/health" && !st.cfg.api_key.is_empty() {
+    let public = matches!(req.uri().path(), "/" | "/health");
+    if !public && !st.cfg.api_key.is_empty() {
         let given = req.headers().get("X-API-Key").map(|v| v.as_bytes()).unwrap_or_default();
         if !bool::from(given.ct_eq(st.cfg.api_key.as_bytes())) {
             return err(StatusCode::UNAUTHORIZED, "unauthorized");
         }
     }
     next.run(req).await
+}
+
+/// The browser upload page (the API key is entered on the page itself).
+async fn index() -> Html<&'static str> {
+    Html(include_str!("index.html"))
 }
 
 async fn health() -> Json<Value> {
@@ -257,10 +265,21 @@ async fn serve(cfg: Config, ocr: Ocr) {
     let st: Shared = Arc::new(AppState { permits: Semaphore::new(cfg.max_concurrent), cfg, ocr });
 
     let app = Router::new()
+        .route("/", get(index))
         .route("/health", get(health))
         .route("/decode", post(decode))
         .layer(DefaultBodyLimit::max(limit))
         .layer(middleware::from_fn_with_state(st.clone(), auth))
+        // Outermost: answers CORS preflights before auth and adds CORS headers
+        // to every reply (errors included), so pages on other origins work.
+        // Safe with any origin: auth is a header key, not cookies.
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods(Any)
+                .allow_headers(Any)
+                .max_age(std::time::Duration::from_secs(86400)),
+        )
         .with_state(st);
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.expect("bind");

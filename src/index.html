@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Barcode Reader</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --text: #16181d; --muted: #646b78;
+    --line: #dde1e7; --accent: #2457e6; --accent-soft: #e8eefc;
+    --ok: #127a3e; --ok-soft: #e6f4ec; --bad: #b42318; --bad-soft: #fdeceb;
+    --radius: 14px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115; --card: #171a21; --text: #e8eaee; --muted: #9aa2b1;
+      --line: #2a2f3a; --accent: #6b8cff; --accent-soft: #1d2540;
+      --ok: #4cc27f; --ok-soft: #13291d; --bad: #ff7b6e; --bad-soft: #321816;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 720px; margin: 0 auto; padding: 40px 20px 64px; }
+  h1 { font-size: 1.75rem; margin: 0 0 4px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); margin: 0 0 28px; }
+  .card {
+    background: var(--card); border: 1px solid var(--line);
+    border-radius: var(--radius); padding: 20px;
+  }
+  label { display: block; font-weight: 600; font-size: 0.9rem; margin-bottom: 6px; }
+  .row { display: flex; gap: 8px; }
+  input[type=text], input[type=password], input[type=url] {
+    flex: 1; min-width: 0; padding: 10px 12px; font: inherit; color: var(--text);
+    background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+  }
+  input:focus-visible, button:focus-visible, .drop:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+  input.invalid { border-color: var(--bad); }
+  button {
+    font: inherit; font-weight: 600; cursor: pointer; border-radius: 10px;
+    padding: 10px 14px; border: 1px solid var(--line); background: var(--card); color: var(--text);
+  }
+  button:hover { border-color: var(--accent); }
+  .hint { color: var(--muted); font-size: 0.85rem; margin: 6px 0 0; }
+  details { margin-top: 14px; }
+  summary { cursor: pointer; color: var(--muted); font-size: 0.9rem; }
+  details .row { margin-top: 10px; }
+
+  .drop {
+    margin-top: 16px; border: 2px dashed var(--line); border-radius: var(--radius);
+    background: var(--card); padding: 44px 20px; text-align: center; cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .drop:hover, .drop.over { border-color: var(--accent); background: var(--accent-soft); }
+  .drop strong { display: block; font-size: 1.1rem; margin-bottom: 4px; }
+  .drop span { color: var(--muted); font-size: 0.9rem; }
+  #file { display: none; }
+
+  #results { margin-top: 20px; display: grid; gap: 12px; }
+  .item { display: grid; grid-template-columns: 88px 1fr; gap: 16px; align-items: start; }
+  .thumb {
+    width: 88px; height: 88px; object-fit: cover; border-radius: 10px;
+    border: 1px solid var(--line); background: var(--bg);
+  }
+  .name { font-weight: 600; word-break: break-all; }
+  .meta { color: var(--muted); font-size: 0.85rem; }
+  .status { margin-top: 8px; font-size: 0.95rem; }
+  .status.wait { color: var(--muted); }
+  .status.none { color: var(--muted); }
+  .status.err { color: var(--bad); background: var(--bad-soft); padding: 8px 10px; border-radius: 8px; }
+  .code {
+    margin-top: 8px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    background: var(--ok-soft); border-radius: 10px; padding: 10px 12px;
+  }
+  .fmt {
+    font-size: 0.75rem; font-weight: 700; color: var(--ok); text-transform: uppercase;
+    letter-spacing: 0.04em; border: 1px solid currentColor; border-radius: 6px; padding: 1px 6px;
+  }
+  .text {
+    flex: 1; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 1rem; word-break: break-all; user-select: all;
+  }
+  .code button { padding: 6px 10px; font-size: 0.85rem; }
+  .spinner {
+    display: inline-block; width: 14px; height: 14px; margin-right: 8px; vertical-align: -2px;
+    border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%;
+    animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 3s; } }
+  @media (max-width: 480px) { .item { grid-template-columns: 64px 1fr; } .thumb { width: 64px; height: 64px; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Barcode Reader</h1>
+  <p class="sub">Upload a photo and get the barcode or QR code in it.</p>
+
+  <section class="card" aria-label="Settings">
+    <label for="key">API key</label>
+    <div class="row">
+      <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your X-API-Key">
+      <button type="button" id="showKey" aria-pressed="false">Show</button>
+    </div>
+    <p class="hint">Saved in this browser only, so you don't have to enter it again.</p>
+    <details>
+      <summary>Server address</summary>
+      <div class="row">
+        <input id="api" type="url" spellcheck="false" aria-label="Server address">
+        <button type="button" id="resetApi">Reset</button>
+      </div>
+    </details>
+  </section>
+
+  <div class="drop" id="drop" tabindex="0" role="button" aria-describedby="dropHint">
+    <strong>Drop images here or click to choose</strong>
+    <span id="dropHint">You can also paste an image with Ctrl+V. JPEG, PNG, WebP and more, up to 16 MB.</span>
+  </div>
+  <input id="file" type="file" accept="image/*" multiple>
+
+  <section id="results" aria-live="polite" aria-label="Results"></section>
+</main>
+
+<script>
+(() => {
+  const RENDER_URL = "https://imagereader.onrender.com";
+  // Served by the API itself -> same origin; opened as a local file -> the Render URL.
+  const DEFAULT_API = location.protocol.startsWith("http") ? location.origin : RENDER_URL;
+  const TIMEOUT_MS = 120000;   // free Render instances can take ~60 s to wake up
+
+  const $ = (id) => document.getElementById(id);
+  const keyEl = $("key"), apiEl = $("api"), drop = $("drop"), fileEl = $("file"), results = $("results");
+
+  keyEl.value = localStorage.getItem("barcodeApiKey") || "";
+  apiEl.value = localStorage.getItem("barcodeApiUrl") || DEFAULT_API;
+  keyEl.addEventListener("input", () => { localStorage.setItem("barcodeApiKey", keyEl.value.trim()); keyEl.classList.remove("invalid"); });
+  apiEl.addEventListener("input", () => localStorage.setItem("barcodeApiUrl", apiEl.value.trim()));
+  $("resetApi").onclick = () => { apiEl.value = DEFAULT_API; localStorage.removeItem("barcodeApiUrl"); };
+  $("showKey").onclick = (e) => {
+    const show = keyEl.type === "password";
+    keyEl.type = show ? "text" : "password";
+    e.target.textContent = show ? "Hide" : "Show";
+    e.target.setAttribute("aria-pressed", String(show));
+  };
+
+  drop.onclick = () => fileEl.click();
+  drop.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileEl.click(); } };
+  fileEl.onchange = () => { enqueue([...fileEl.files]); fileEl.value = ""; };
+  ["dragenter", "dragover"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+  ["dragleave", "drop"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
+  drop.addEventListener("drop", (e) => enqueue([...e.dataTransfer.files]));
+  document.addEventListener("paste", (e) => {
+    const files = [...e.clipboardData.items].filter((i) => i.kind === "file").map((i) => i.getAsFile());
+    if (files.length) enqueue(files);
+  });
+
+  // Upload one file at a time so a sleeping free instance isn't flooded.
+  let queue = Promise.resolve();
+  function enqueue(files) {
+    files.filter((f) => f && f.type.startsWith("image/")).forEach((f) => {
+      const card = addCard(f);
+      queue = queue.then(() => upload(f, card));
+    });
+  }
+
+  function el(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+
+  function fmtSize(n) {
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(0) + " KB";
+    return (n / 1024 / 1024).toFixed(1) + " MB";
+  }
+
+  function addCard(file) {
+    const card = el("article", "card item");
+    const img = el("img", "thumb");
+    img.alt = "";
+    img.src = URL.createObjectURL(file);
+    const body = el("div");
+    body.append(el("div", "name", file.name || "pasted image"),
+                el("div", "meta", fmtSize(file.size)));
+    const status = el("div", "status wait", "Waiting…");
+    body.append(status);
+    card.append(img, body);
+    results.prepend(card);
+    return { body, status };
+  }
+
+  async function upload(file, { body, status }) {
+    const api = (apiEl.value.trim() || DEFAULT_API).replace(/\/+$/, "");
+    status.className = "status wait";
+    status.innerHTML = '<span class="spinner" aria-hidden="true"></span>Reading barcode…';
+    const slow = setTimeout(() => {
+      status.innerHTML = '<span class="spinner" aria-hidden="true"></span>Still working. If the server was asleep, waking it can take up to a minute…';
+    }, 5000);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+    const started = performance.now();
+    try {
+      const form = new FormData();
+      form.append("image", file, file.name || "image.png");
+      const headers = {};
+      const key = keyEl.value.trim();
+      if (key) headers["X-API-Key"] = key;
+      const res = await fetch(api + "/decode", { method: "POST", headers, body: form, signal: ctrl.signal });
+      let data;
+      try { data = await res.json(); } catch { data = {}; }
+      const secs = ((performance.now() - started) / 1000).toFixed(2) + " s";
+
+      if (!res.ok) {
+        if (res.status === 401) { keyEl.classList.add("invalid"); keyEl.focus(); }
+        const msg = res.status === 401 ? "Wrong or missing API key." : (data.error || ("Server error " + res.status));
+        return showError(status, msg);
+      }
+      status.remove();
+      if (data.source === "barcode") {
+        for (const b of data.barcodes || []) body.append(codeRow(String(b.format || "").replace("BarcodeFormat.", ""), b.text));
+      } else if (data.source === "ocr") {
+        for (const c of data.candidates || []) body.append(codeRow("OCR", c));
+      } else {
+        body.append(el("div", "status none", "No barcode found in this image."));
+      }
+      body.querySelector(".meta").textContent += " · " + secs;
+    } catch (e) {
+      showError(status, e.name === "AbortError"
+        ? "The server took too long to answer. Try again in a moment."
+        : "Couldn't reach the server at " + api + ". Check the address and your connection.");
+    } finally {
+      clearTimeout(slow);
+      clearTimeout(timer);
+    }
+  }
+
+  function showError(status, msg) {
+    status.className = "status err";
+    status.textContent = msg;
+  }
+
+  function codeRow(format, text) {
+    const row = el("div", "code");
+    const copy = el("button", null, "Copy");
+    copy.type = "button";
+    copy.onclick = async () => {
+      try { await navigator.clipboard.writeText(text); copy.textContent = "Copied"; }
+      catch { copy.textContent = "Select & copy"; }
+      setTimeout(() => (copy.textContent = "Copy"), 1500);
+    };
+    row.append(el("span", "fmt", format), el("span", "text", text), copy);
+    return row;
+  }
+})();
+</script>
+</body>
+</html>

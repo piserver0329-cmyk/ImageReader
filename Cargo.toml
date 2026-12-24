@@ -24,6 +24,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 subtle = "2.6"
 base64 = "0.23"
+tower-http = { version = "0.6", features = ["cors"] }
 
 [profile.release]
 opt-level = 3
