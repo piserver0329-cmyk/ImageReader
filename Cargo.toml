@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 zxing-cpp = { version = "=0.4.1", features = ["bundled"] }
 image = { version = "0.25", default-features = false, features = ["rayon", "jpeg", "png", "webp", "gif", "bmp", "tiff", "pnm", "ico", "tga", "qoi"] }
 fast_image_resize = { version = "6", features = ["rayon"] }
@@ -25,6 +25,7 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 subtle = "2.6"
 base64 = "0.23"
 tower-http = { version = "0.6", features = ["cors"] }
+jpeg-decoder = "0.3"
 
 [profile.release]
 opt-level = 3

@@ -39,3 +39,6 @@ if the machine has none), start `./target/release/image-reader`.
 | `DECODE_MEM_BUDGET_MB` | 1024 | per-request memory for parallel attempts |
 | `MAX_DECODE_PIXELS` | 12000000 | skip 2×/3× upscales larger than this (`0` = original exhaustive search) |
 | `SKIP_RIGHT_ANGLES` | true | skip explicit 90°/270° rotations (zxing's try_rotate covers them) |
+| `DECODE_TIME_BUDGET_MS` | 8000 | cap on the slow search when the quick reads fail (`0` = no cap) |
+| `KEEP_ALIVE` | off | ping own `/health` every 10 min so Render's free plan never sleeps (uses `RENDER_EXTERNAL_URL`) |
+| `KEEP_ALIVE_URL` / `KEEP_ALIVE_INTERVAL_SECS` | – / 600 | override the keep-alive address / interval |

@@ -8,6 +8,7 @@
 //! sequential one while using every core.
 
 use std::io::Cursor;
+use std::time::{Duration, Instant};
 
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 use rayon::prelude::*;
@@ -73,8 +74,61 @@ fn to_gray(img: DynamicImage) -> Gray {
     }
 }
 
-/// Decode, apply EXIF orientation, convert to L and normalise the size.
-pub fn prep(raw: &[u8], cfg: &Config) -> Result<Gray, DecodeError> {
+fn orient(g: Gray, orientation: image::metadata::Orientation) -> Gray {
+    if orientation == image::metadata::Orientation::NoTransforms {
+        return g;
+    }
+    let buf = image::GrayImage::from_raw(g.w as u32, g.h as u32, g.px).expect("buffer size");
+    let mut d = DynamicImage::ImageLuma8(buf);
+    d.apply_orientation(orientation);
+    let (w, h) = (d.width() as usize, d.height() as usize);
+    Gray::new(w, h, d.into_luma8().into_raw())
+}
+
+/// JPEG fast path: let the decoder do the downscaling inside the IDCT
+/// (1/2, 1/4 or 1/8 size), which skips most of the decoding work for large
+/// phone photos. Returns `None` to fall back to the generic decoder.
+fn decode_jpeg_scaled(raw: &[u8], cfg: &Config) -> Option<Result<Gray, DecodeError>> {
+    use jpeg_decoder::{Decoder, PixelFormat};
+    if raw.len() < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
+        return None;
+    }
+    let mut d = Decoder::new(Cursor::new(raw));
+    d.read_info().ok()?;
+    let info = d.info()?;
+    let (w, h) = (info.width as u64, info.height as u64);
+    if w * h > 2 * cfg.max_image_pixels {
+        return Some(Err(DecodeError::TooLarge));
+    }
+    if !matches!(info.pixel_format, PixelFormat::L8 | PixelFormat::RGB24) {
+        return None; // CMYK / 12-bit: generic path
+    }
+    let longest = w.max(h) as f64;
+    if longest > cfg.max_dimension as f64 {
+        // Accept a reduced size down to 75% of the target: it is still plenty
+        // for decoding and lets e.g. 4032 px photos use the 1/2 IDCT for 2048.
+        let target = (cfg.max_dimension as f64 * 0.75).max(cfg.min_dimension as f64);
+        let s = target / longest;
+        d.scale(((w as f64 * s).ceil() as u16).max(1), ((h as f64 * s).ceil() as u16).max(1)).ok()?;
+    }
+    d.set_max_decoding_buffer_size(usize::MAX);
+    let px = d.decode().ok()?;
+    let info = d.info()?;
+    let (ow, oh) = (info.width as usize, info.height as usize);
+    let g = match info.pixel_format {
+        PixelFormat::L8 => Gray::new(ow, oh, px),
+        PixelFormat::RGB24 => rgb_to_l(&px, 3, ow, oh),
+        _ => return None,
+    };
+    let orientation = d
+        .exif_data()
+        .and_then(image::metadata::Orientation::from_exif_chunk)
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    Some(Ok(orient(g, orientation)))
+}
+
+/// Any supported format via the `image` crate, oriented, as L.
+fn decode_generic(raw: &[u8], cfg: &Config) -> Result<Gray, DecodeError> {
     let reader = ImageReader::new(Cursor::new(raw))
         .with_guessed_format()
         .map_err(|_| DecodeError::NotAnImage)?;
@@ -96,17 +150,16 @@ pub fn prep(raw: &[u8], cfg: &Config) -> Result<Gray, DecodeError> {
         image::ImageError::Unsupported(_) => DecodeError::NotAnImage,
         e => DecodeError::Other(e.to_string()),
     })?;
-
     // Grayscale first (1 byte/px), then orient: both orders give the same pixels.
-    let mut g = to_gray(img);
-    if orientation != image::metadata::Orientation::NoTransforms {
-        let buf = image::GrayImage::from_raw(g.w as u32, g.h as u32, g.px).expect("buffer size");
-        let mut d = DynamicImage::ImageLuma8(buf);
-        d.apply_orientation(orientation);
-        let (w, h) = (d.width() as usize, d.height() as usize);
-        g = Gray::new(w, h, d.into_luma8().into_raw());
-    }
+    Ok(orient(to_gray(img), orientation))
+}
 
+/// Decode, apply EXIF orientation, convert to L and normalise the size.
+pub fn prep(raw: &[u8], cfg: &Config) -> Result<Gray, DecodeError> {
+    let g = match decode_jpeg_scaled(raw, cfg) {
+        Some(r) => r?,
+        None => decode_generic(raw, cfg)?,
+    };
     let longest = g.w.max(g.h);
     let s = if longest > cfg.max_dimension {
         cfg.max_dimension as f64 / longest as f64
@@ -167,6 +220,10 @@ fn read(img: &Gray) -> Option<Vec<Found>> {
 /// scales [1, 2, 3] × angles [unrotated, 90, 270, ±5, ±10, ±15, ±45].
 const ALL_ANGLES: [i32; 11] = [0, 90, 270, 5, -5, 10, -10, 15, -15, 45, -45];
 
+fn expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|d| Instant::now() >= d)
+}
+
 #[derive(Clone, Copy)]
 struct Attempt {
     img: usize, // index into the prepared image list
@@ -180,7 +237,7 @@ fn attempt(imgs: &[Gray], a: Attempt) -> Option<Vec<Found>> {
 
 /// Runs `attempts` in parallel and returns the first success *in list order*
 /// (identical to a sequential scan), bounding how many run at once by memory.
-fn search(imgs: &[Gray], attempts: &[Attempt], budget: usize) -> Option<Vec<Found>> {
+fn search(imgs: &[Gray], attempts: &[Attempt], budget: usize, deadline: Option<Instant>) -> Option<Vec<Found>> {
     if attempts.is_empty() {
         return None;
     }
@@ -189,10 +246,15 @@ fn search(imgs: &[Gray], attempts: &[Attempt], budget: usize) -> Option<Vec<Foun
     let chunk = (budget / (biggest * 3).max(1)).max(1);
     attempts
         .chunks(chunk)
-        .find_map(|c| c.par_iter().with_max_len(1).find_map_first(|&a| attempt(imgs, a)))
+        .take_while(|_| !expired(deadline))
+        .find_map(|c| {
+            c.par_iter()
+                .with_max_len(1)
+                .find_map_first(|&a| if expired(deadline) { None } else { attempt(imgs, a) })
+        })
 }
 
-fn decode_variants(img: &Gray, cfg: &Config) -> Vec<Found> {
+fn decode_variants(img: &Gray, cfg: &Config, deadline: Option<Instant>) -> Vec<Found> {
     // The plain read (variant 0, scale 1, unrotated) was already done by the caller.
     let angles: Vec<i32> = ALL_ANGLES
         .iter()
@@ -226,6 +288,10 @@ fn decode_variants(img: &Gray, cfg: &Config) -> Vec<Found> {
     let budget = cfg.decode_mem_budget;
     let mut i = 0;
     while i < groups.len() {
+        if expired(deadline) {
+            tracing::debug!("time budget used up, stopping the search");
+            return Vec::new();
+        }
         let mut imgs: Vec<Gray> = Vec::new();
         let mut attempts: Vec<Attempt> = Vec::new();
         let mut held = 0usize;
@@ -252,8 +318,8 @@ fn decode_variants(img: &Gray, cfg: &Config) -> Vec<Found> {
             }
             i += 1;
         }
-        let t0 = std::time::Instant::now();
-        let hit = search(&imgs, &attempts, budget);
+        let t0 = Instant::now();
+        let hit = search(&imgs, &attempts, budget, deadline);
         tracing::debug!(images = imgs.len(), attempts = attempts.len(), ms = t0.elapsed().as_millis() as u64, "batch");
         if let Some(r) = hit {
             return r;
@@ -270,21 +336,34 @@ pub type CropBox = (usize, usize, usize, usize);
 /// decode the vast majority of inputs in milliseconds), then the exhaustive
 /// variant search on the crop, then on the whole image.
 pub fn try_barcode(raw: &[u8], cfg: &Config) -> Result<(Vec<Found>, Option<CropBox>), DecodeError> {
+    let t = Instant::now();
+    let ms = |t: Instant| t.elapsed().as_millis() as u64;
+    // The cheap plain reads always run; only the exhaustive search is capped.
+    let deadline = (cfg.decode_time_budget_ms > 0).then(|| t + Duration::from_millis(cfg.decode_time_budget_ms));
     let base = prep(raw, cfg)?;
+    tracing::debug!(w = base.w, h = base.h, ms = ms(t), "prep");
+    let t1 = Instant::now();
     let crop = locate_barcode(&base, cfg.detect_width).map(|b| (b, base.crop(b.0, b.1, b.2, b.3)));
+    tracing::debug!(found = crop.is_some(), ms = ms(t1), "locate");
     if let Some((b, c)) = &crop {
-        if let Some(r) = read(c) {
+        let t2 = Instant::now();
+        let r = read(c);
+        tracing::debug!(ms = ms(t2), hit = r.is_some(), "crop plain read");
+        if let Some(r) = r {
             return Ok((r, Some(*b)));
         }
     }
-    if let Some(r) = read(&base) {
+    let t3 = Instant::now();
+    let r = read(&base);
+    tracing::debug!(ms = ms(t3), hit = r.is_some(), "full plain read");
+    if let Some(r) = r {
         return Ok((r, None));
     }
     if let Some((b, c)) = &crop {
-        let res = decode_variants(c, cfg);
+        let res = decode_variants(c, cfg, deadline);
         if !res.is_empty() {
             return Ok((res, Some(*b)));
         }
     }
-    Ok((decode_variants(&base, cfg), None))
+    Ok((decode_variants(&base, cfg, deadline), None))
 }

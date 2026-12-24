@@ -21,6 +21,9 @@ pub struct Config {
     pub max_decode_pixels: usize,
     /// Skip the explicit 90°/270° rotations; zxing's try_rotate covers them.
     pub skip_right_angles: bool,
+    /// Wall-clock cap for the exhaustive search after the quick reads fail
+    /// (0 = no cap). Keeps "no barcode" answers fast on small CPUs.
+    pub decode_time_budget_ms: u64,
 }
 
 fn num<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -43,6 +46,7 @@ impl Config {
             max_concurrent: num("MAX_CONCURRENT", cpus).max(1),
             decode_mem_budget: num::<usize>("DECODE_MEM_BUDGET_MB", 1024) * 1024 * 1024,
             max_decode_pixels: num("MAX_DECODE_PIXELS", 12_000_000),
+            decode_time_budget_ms: num("DECODE_TIME_BUDGET_MS", 8000),
             skip_right_angles: !matches!(
                 env::var("SKIP_RIGHT_ANGLES").unwrap_or_default().to_ascii_lowercase().as_str(),
                 "0" | "false" | "no" | "off"

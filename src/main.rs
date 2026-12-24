@@ -259,7 +259,40 @@ fn main() {
         .block_on(serve(cfg, ocr));
 }
 
+/// Render's free plan puts a service to sleep after 15 minutes without
+/// inbound traffic, and waking it takes 30-60 s. With KEEP_ALIVE on, the
+/// service requests its own public /health every 10 minutes so it stays awake.
+/// The public URL comes from KEEP_ALIVE_URL, or RENDER_EXTERNAL_URL (set by Render).
+fn spawn_keep_alive() {
+    let on = std::env::var("KEEP_ALIVE").is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+    if !on {
+        return;
+    }
+    let Some(base) = std::env::var("KEEP_ALIVE_URL").ok().or_else(|| std::env::var("RENDER_EXTERNAL_URL").ok()) else {
+        tracing::warn!("KEEP_ALIVE is on but neither KEEP_ALIVE_URL nor RENDER_EXTERNAL_URL is set");
+        return;
+    };
+    let url = format!("{}/health", base.trim_end_matches('/'));
+    let every: u64 = std::env::var("KEEP_ALIVE_INTERVAL_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(600).max(5);
+    tracing::info!("keep-alive: pinging {url} every {every} s");
+    tokio::spawn(async move {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .expect("http client");
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(every));
+        tick.tick().await; // the first tick fires immediately; skip it
+        loop {
+            tick.tick().await;
+            if let Err(e) = client.get(&url).send().await {
+                tracing::warn!("keep-alive ping failed: {e}");
+            }
+        }
+    });
+}
+
 async fn serve(cfg: Config, ocr: Ocr) {
+    spawn_keep_alive();
     let port = cfg.port;
     let limit = cfg.max_upload_bytes;
     let st: Shared = Arc::new(AppState { permits: Semaphore::new(cfg.max_concurrent), cfg, ocr });

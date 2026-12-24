@@ -10,7 +10,11 @@ services:
       - key: API_KEY
         generateValue: true
       - key: MAX_DIMENSION
-        value: "3500"
+        value: "2048"
+      - key: DECODE_TIME_BUDGET_MS
+        value: "5000"
+      - key: KEEP_ALIVE
+        value: "true"
       - key: MAX_CONCURRENT
         value: "2"
       - key: DECODE_MEM_BUDGET_MB
