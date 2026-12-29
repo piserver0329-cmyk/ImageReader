@@ -311,7 +311,7 @@ async fn download_image(st: &Shared, wa_image_id: &str, token: &str, worker: &st
     {
         Ok(r) => r,
         Err(e) => {
-            log_err(format!("error downloading image: {e}"), None);
+            log_err(format!("error downloading image: {}", chain(&e)), None);
             return None;
         }
     };
@@ -328,7 +328,7 @@ async fn download_image(st: &Shared, wa_image_id: &str, token: &str, worker: &st
     let resp = match st.http.get(&media_url).header("Authorization", &auth).timeout(Duration::from_secs(30)).send().await {
         Ok(r) => r,
         Err(e) => {
-            log_err(format!("error downloading image: {e}"), None);
+            log_err(format!("error downloading image: {}", chain(&e)), None);
             return None;
         }
     };
@@ -343,7 +343,7 @@ async fn download_image(st: &Shared, wa_image_id: &str, token: &str, worker: &st
             return None;
         }
         Err(e) => {
-            log_err(format!("error downloading image: {e}"), None);
+            log_err(format!("error downloading image: {}", chain(&e)), None);
             return None;
         }
     };
@@ -402,6 +402,19 @@ async fn analyze_image(st: &Shared, bytes: &Bytes, wa_image_id: &str, worker: &s
     }
 }
 
+/// The error and all its causes ("error sending request: ... : handshake failure"),
+/// since reqwest's own message leaves out why the request failed.
+fn chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        out.push_str(": ");
+        out.push_str(&c.to_string());
+        cur = c.source();
+    }
+    out
+}
+
 fn basic_auth(st: &Shared) -> Option<String> {
     let (u, p) = (&st.cfg.response_api_username, &st.cfg.response_api_password);
     (!u.is_empty()).then(|| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{u}:{p}"))))
@@ -451,9 +464,10 @@ async fn send_response(st: &Shared, message_id: &str, wa_image_id: &str, consign
             }
         }
         Err(e) => {
+            let e = chain(&e);
             tracing::error!("[{worker}] error sending response to API: {e}");
-            st.payload_log.log("API_RESPONSE_EXCEPTION", message_id, json!({"error": e.to_string(), "thread_id": worker}), None);
-            json!({"status": "error", "error": e.to_string()})
+            st.payload_log.log("API_RESPONSE_EXCEPTION", message_id, json!({"error": e, "thread_id": worker}), None);
+            json!({"status": "error", "error": e})
         }
     }
 }
@@ -480,8 +494,9 @@ async fn send_error_response(st: &Shared, message_id: &str, wa_image_id: &str, e
             tracing::info!("error response sent to API");
         }
         Err(e) => {
+            let e = chain(&e);
             tracing::error!("failed to send error response: {e}");
-            st.payload_log.log("ERROR_RESPONSE_EXCEPTION", message_id, json!({"error": e.to_string()}), None);
+            st.payload_log.log("ERROR_RESPONSE_EXCEPTION", message_id, json!({"error": e}), None);
         }
     }
 }
