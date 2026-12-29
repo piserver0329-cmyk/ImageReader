@@ -16,7 +16,9 @@ zxing-cpp = { version = "=0.4.1", features = ["bundled"] }
 image = { version = "0.25", default-features = false, features = ["rayon", "jpeg", "png", "webp", "gif", "bmp", "tiff", "pnm", "ico", "tga", "qoi"] }
 fast_image_resize = { version = "6", features = ["rayon"] }
 rayon = "1.12"
-reqwest = { version = "0.13", features = ["multipart", "json"] }
+# native-tls (OpenSSL): the callback server only offers TLS 1.2 CBC ciphers,
+# which rustls does not support. Vendored so the build needs no system libssl.
+reqwest = { version = "0.13", default-features = false, features = ["native-tls-vendored", "charset", "http2", "system-proxy", "multipart", "json"] }
 regex = "1"
 serde_json = "1"
 mimalloc = { version = "0.1", default-features = false }
