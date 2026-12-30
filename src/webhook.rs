@@ -26,7 +26,6 @@ use axum::{
 use base64::Engine;
 use serde_json::{Map, Value, json};
 
-use crate::decode::try_barcode;
 use crate::{Shared, err};
 
 const MAX_RECORDS: usize = 1000;
@@ -286,6 +285,31 @@ async fn fail(st: &Shared, message_id: &str, wa_image_id: &str, error: &str) {
     send_error_response(st, message_id, wa_image_id, error).await;
 }
 
+/// Sends a request, retrying when the other side is unreachable or answers
+/// 429/5xx (temporary trouble): 3 tries in all, 2 s then 6 s apart. Other
+/// answers, such as 401 or 404, are returned at once: repeating won't help.
+async fn send_retry(build: impl Fn() -> reqwest::RequestBuilder, what: &str, worker: &str) -> Result<reqwest::Response, reqwest::Error> {
+    const WAITS: [u64; 2] = [2, 6];
+    let mut tries = 0;
+    loop {
+        let r = build().send().await;
+        let temporary = match &r {
+            Ok(resp) => resp.status().is_server_error() || resp.status().as_u16() == 429,
+            Err(_) => true,
+        };
+        if !temporary || tries == WAITS.len() {
+            return r;
+        }
+        let why = match &r {
+            Ok(resp) => format!("HTTP {}", resp.status().as_u16()),
+            Err(e) => chain(e),
+        };
+        tracing::warn!("[{worker}] {what} failed ({why}), retrying in {} s", WAITS[tries]);
+        tokio::time::sleep(Duration::from_secs(WAITS[tries])).await;
+        tries += 1;
+    }
+}
+
 /// Two steps, like the Python version: the media id gives a short-lived URL,
 /// which is then downloaded with the same bearer token.
 async fn download_image(st: &Shared, wa_image_id: &str, token: &str, worker: &str) -> Option<Bytes> {
@@ -301,14 +325,7 @@ async fn download_image(st: &Shared, wa_image_id: &str, token: &str, worker: &st
         st.payload_log.log("IMAGE_DOWNLOAD_ERROR", wa_image_id, p, None);
     };
     let auth = format!("Bearer {}", token.trim());
-    let info = match st
-        .http
-        .get(&url)
-        .header("Authorization", &auth)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-    {
+    let info = match send_retry(|| st.http.get(&url).header("Authorization", &auth).timeout(Duration::from_secs(30)), "media lookup", worker).await {
         Ok(r) => r,
         Err(e) => {
             log_err(format!("error downloading image: {}", chain(&e)), None);
@@ -325,7 +342,7 @@ async fn download_image(st: &Shared, wa_image_id: &str, token: &str, worker: &st
         log_err("Media URL not found in response".into(), None);
         return None;
     };
-    let resp = match st.http.get(&media_url).header("Authorization", &auth).timeout(Duration::from_secs(30)).send().await {
+    let resp = match send_retry(|| st.http.get(&media_url).header("Authorization", &auth).timeout(Duration::from_secs(30)), "image download", worker).await {
         Ok(r) => r,
         Err(e) => {
             log_err(format!("error downloading image: {}", chain(&e)), None);
@@ -361,11 +378,8 @@ async fn download_image(st: &Shared, wa_image_id: &str, token: &str, worker: &st
 /// OCR number when OCR is configured. Returns "" when nothing is found.
 async fn analyze_image(st: &Shared, bytes: &Bytes, wa_image_id: &str, worker: &str) -> String {
     tracing::info!("[{worker}] analyzing image for codes");
-    let result = {
-        let _permit = st.permits.acquire().await.expect("semaphore open");
-        let (st2, raw) = (st.clone(), bytes.clone());
-        tokio::task::spawn_blocking(move || try_barcode(&raw, &st2.cfg)).await
-    };
+    // Nobody waits on a webhook job, so it gets the longer budget.
+    let result = crate::run_decode(st, bytes.clone(), st.cfg.webhook_decode_time_budget_ms).await;
     let found = match result {
         Ok(Ok((codes, _))) => codes.into_iter().next().map(|c| (c.format, c.text)),
         Ok(Err(e)) => {
@@ -442,13 +456,15 @@ async fn send_response(st: &Shared, message_id: &str, wa_image_id: &str, consign
 
     // Like the Python version, the success response is sent without Basic
     // auth unless RESPONSE_AUTH_ON_SUCCESS is turned on.
-    let mut req = st.http.post(&st.cfg.response_url).json(&payload).timeout(Duration::from_secs(60));
-    if st.cfg.response_auth_on_success {
-        if let Some(a) = basic_auth(st) {
-            req = req.header("Authorization", a);
+    let auth = if st.cfg.response_auth_on_success { basic_auth(st) } else { None };
+    let build = || {
+        let req = st.http.post(&st.cfg.response_url).json(&payload).timeout(Duration::from_secs(60));
+        match &auth {
+            Some(a) => req.header("Authorization", a),
+            None => req,
         }
-    }
-    match req.send().await {
+    };
+    match send_retry(build, "sending result", worker).await {
         Ok(resp) => {
             let code = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
@@ -482,11 +498,15 @@ async fn send_error_response(st: &Shared, message_id: &str, wa_image_id: &str, e
         "ErrorMessage": error,
     });
     st.payload_log.log("OUTGOING_ERROR_RESPONSE", message_id, payload.clone(), Some(json!({"api_url": st.cfg.response_url})));
-    let mut req = st.http.post(&st.cfg.response_url).json(&payload).timeout(Duration::from_secs(30));
-    if let Some(a) = basic_auth(st) {
-        req = req.header("Authorization", a);
-    }
-    match req.send().await {
+    let auth = basic_auth(st);
+    let build = || {
+        let req = st.http.post(&st.cfg.response_url).json(&payload).timeout(Duration::from_secs(30));
+        match &auth {
+            Some(a) => req.header("Authorization", a),
+            None => req,
+        }
+    };
+    match send_retry(build, "sending error result", "-").await {
         Ok(resp) => {
             let code = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();

@@ -13,6 +13,7 @@ mod decode;
 mod detect;
 mod imaging;
 mod ocr;
+mod hard;
 mod profile;
 mod webhook;
 
@@ -33,7 +34,7 @@ use tokio::sync::Semaphore;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::config::Config;
-use crate::decode::{DecodeError, try_barcode};
+use crate::decode::{CropBox, DecodeError, Found, try_barcode};
 use crate::ocr::Ocr;
 
 #[global_allocator]
@@ -42,7 +43,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 struct AppState {
     cfg: Config,
     ocr: Ocr,
-    permits: Semaphore,
+    permits: Arc<Semaphore>,
     http: reqwest::Client,
     records: webhook::Records,
     webhook_slots: Semaphore,
@@ -167,6 +168,37 @@ async fn read_image(st: &Shared, req: Request) -> Result<Bytes, Response> {
         .map_err(|_| too_large())
 }
 
+/// Runs the decoder on a blocking thread with `budget_ms` of search time.
+/// The concurrency permit travels with the thread, so a stuck decode still
+/// counts against MAX_CONCURRENT, but the caller gets an answer after a hard
+/// timeout instead of waiting forever. A panic comes back as an error.
+pub(crate) async fn run_decode(
+    st: &Shared,
+    raw: Bytes,
+    budget_ms: u64,
+) -> Result<Result<(Vec<Found>, Option<CropBox>), DecodeError>, String> {
+    let permit = st.permits.clone().acquire_owned().await.map_err(|e| e.to_string())?;
+    let mut cfg = st.cfg.clone();
+    cfg.decode_time_budget_ms = budget_ms;
+    let job = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        try_barcode(&raw, &cfg)
+    });
+    if budget_ms == 0 {
+        return job.await.map_err(|e| format!("decoder crashed: {e}"));
+    }
+    // The search stops at its deadline between attempts; the grace covers a
+    // single slow attempt and the final steps.
+    let hard = std::time::Duration::from_millis(budget_ms + budget_ms.max(15_000));
+    match tokio::time::timeout(hard, job).await {
+        Ok(r) => r.map_err(|e| format!("decoder crashed: {e}")),
+        Err(_) => {
+            tracing::error!("decode still running after {} ms, giving up on it", hard.as_millis());
+            Err("decode timed out".into())
+        }
+    }
+}
+
 async fn decode(State(st): State<Shared>, req: Request) -> Response {
     let raw = match read_image(&st, req).await {
         Ok(b) => b,
@@ -176,11 +208,7 @@ async fn decode(State(st): State<Shared>, req: Request) -> Response {
         return err(StatusCode::BAD_REQUEST, "no image data");
     }
 
-    let result = {
-        let _permit = st.permits.acquire().await.expect("semaphore open");
-        let (st2, raw2) = (st.clone(), raw.clone());
-        tokio::task::spawn_blocking(move || try_barcode(&raw2, &st2.cfg)).await
-    };
+    let result = run_decode(&st, raw.clone(), st.cfg.decode_time_budget_ms).await;
     let (results, crop) = match result {
         Ok(Ok(v)) => v,
         Ok(Err(DecodeError::NotAnImage)) => return err(StatusCode::BAD_REQUEST, "not a valid image"),
@@ -190,7 +218,7 @@ async fn decode(State(st): State<Shared>, req: Request) -> Response {
             return err(StatusCode::INTERNAL_SERVER_ERROR, format!("decode failed: {e}"));
         }
         Err(e) => {
-            tracing::error!("decode panicked: {e}");
+            tracing::error!("decode failed: {e}");
             return err(StatusCode::INTERNAL_SERVER_ERROR, format!("decode failed: {e}"));
         }
     };
@@ -306,7 +334,7 @@ async fn serve(cfg: Config, ocr: Ocr) {
     let port = cfg.port;
     let limit = cfg.max_upload_bytes;
     let st: Shared = Arc::new(AppState {
-        permits: Semaphore::new(cfg.max_concurrent),
+        permits: Arc::new(Semaphore::new(cfg.max_concurrent)),
         http: reqwest::Client::builder().build().expect("http client"),
         records: Default::default(),
         webhook_slots: Semaphore::new(cfg.webhook_max_workers),

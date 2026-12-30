@@ -415,24 +415,11 @@ fn bicubic_sample(src: &Gray, xin: f64, yin: f64) -> u8 {
     }
 }
 
-/// `Image.rotate(angle, expand=True, fillcolor=fill, resample=BICUBIC)`.
-pub fn rotate(src: &Gray, angle_deg: f64, fill: u8) -> Gray {
+/// The output→input affine map of `rotate` (applied to pixel centres) and
+/// the output size. Also maps points found in a rotated image back.
+pub fn rotate_matrix(sw: usize, sh: usize, angle_deg: f64) -> ([f64; 6], usize, usize) {
     let angle = angle_deg.rem_euclid(360.0);
-    if angle == 0.0 {
-        return src.clone();
-    }
-    if angle == 90.0 {
-        return rotate90(src);
-    }
-    if angle == 270.0 {
-        return rotate270(src);
-    }
-    if angle == 180.0 {
-        let mut px = src.px.clone();
-        px.reverse();
-        return Gray::new(src.w, src.h, px);
-    }
-    let (w, h) = (src.w as f64, src.h as f64);
+    let (w, h) = (sw as f64, sh as f64);
     let a = -angle.to_radians();
     let r15 = |v: f64| (v * 1e15).round() / 1e15;
     let mut m = [r15(a.cos()), r15(a.sin()), 0.0, r15(-a.sin()), r15(a.cos()), 0.0];
@@ -454,6 +441,28 @@ pub fn rotate(src: &Gray, angle_deg: f64, fill: u8) -> Gray {
     let (t2, t5) = tf(-(nw as f64 - w) / 2.0, -(nh as f64 - h) / 2.0, &m);
     m[2] = t2;
     m[5] = t5;
+    (m, nw, nh)
+}
+
+/// `Image.rotate(angle, expand=True, fillcolor=fill, resample=BICUBIC)`.
+pub fn rotate(src: &Gray, angle_deg: f64, fill: u8) -> Gray {
+    let angle = angle_deg.rem_euclid(360.0);
+    if angle == 0.0 {
+        return src.clone();
+    }
+    if angle == 90.0 {
+        return rotate90(src);
+    }
+    if angle == 270.0 {
+        return rotate270(src);
+    }
+    if angle == 180.0 {
+        let mut px = src.px.clone();
+        px.reverse();
+        return Gray::new(src.w, src.h, px);
+    }
+    let (m, nw, nh) = rotate_matrix(src.w, src.h, angle);
+    let (w, h) = (src.w as f64, src.h as f64);
 
     let mut px = vec![fill; nw * nh];
     px.par_chunks_mut(nw.max(1) * 8).enumerate().for_each(|(band, dst)| {

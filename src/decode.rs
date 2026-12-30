@@ -160,30 +160,89 @@ pub fn prep(raw: &[u8], cfg: &Config) -> Result<Gray, DecodeError> {
         Some(r) => r?,
         None => decode_generic(raw, cfg)?,
     };
+    Ok(normalise(g, cfg))
+}
+
+/// Full-resolution copy (longest side capped at `max_side`) for zooming
+/// into barcodes too small to survive the normal downscale.
+pub fn prep_full(raw: &[u8], cfg: &Config, max_side: usize) -> Option<Gray> {
+    let g = decode_generic(raw, cfg).ok()?;
+    let longest = g.w.max(g.h);
+    if longest <= max_side {
+        return Some(g);
+    }
+    let s = max_side as f64 / longest as f64;
+    Some(resize(&g, (g.w as f64 * s).round() as usize, (g.h as f64 * s).round() as usize, Filter::Lanczos))
+}
+
+/// Longest side of the stored image, read from the header only.
+fn source_longest(raw: &[u8]) -> Option<usize> {
+    let (w, h) = ImageReader::new(Cursor::new(raw)).with_guessed_format().ok()?.into_dimensions().ok()?;
+    Some(w.max(h) as usize)
+}
+
+fn normalise(g: Gray, cfg: &Config) -> Gray {
     let longest = g.w.max(g.h);
     let s = if longest > cfg.max_dimension {
         cfg.max_dimension as f64 / longest as f64
     } else if longest < cfg.min_dimension && longest > 0 {
         cfg.min_dimension as f64 / longest as f64
     } else {
-        return Ok(g);
+        return g;
     };
     let nw = (g.w as f64 * s).round_ties_even() as usize;
     let nh = (g.h as f64 * s).round_ties_even() as usize;
-    Ok(resize(&g, nw, nh, Filter::Lanczos))
+    resize(&g, nw, nh, Filter::Lanczos)
 }
 
 // ---------------------------------------------------------------- zxing
 
 thread_local! {
     static READER: BarcodeReader = zxingcpp::read().formats(formats());
+    // Global-histogram binarizer: one threshold for the whole image. Fails
+    // where the light is uneven but copes better with blur and fine noise,
+    // where the default local binarizer breaks thin bars apart.
+    static READER_GH: BarcodeReader = zxingcpp::read().formats(formats()).binarizer(zxingcpp::Binarizer::GlobalHistogram);
+    // Confirmation readers for weak 1-D formats: a real barcode reads the
+    // same on many scan lines; shadows, glare and noise garble each line
+    // differently, so a misread rarely gets this many lines to agree.
+    static READER_STRICT: BarcodeReader = zxingcpp::read().formats(weak_formats()).min_line_count(STRICT_LINES);
+    static READER_STRICT_GH: BarcodeReader = zxingcpp::read()
+        .formats(weak_formats())
+        .min_line_count(STRICT_LINES)
+        .binarizer(zxingcpp::Binarizer::GlobalHistogram);
+}
+
+const STRICT_LINES: i32 = 5;
+
+fn weak_formats() -> BarcodeFormats {
+    BarcodeFormat::Code39
+        | BarcodeFormat::ITF
+        | BarcodeFormat::Codabar
+        | BarcodeFormat::EAN13
+        | BarcodeFormat::EAN8
+        | BarcodeFormat::UPCA
+        | BarcodeFormat::UPCE
 }
 
 pub(crate) fn read(img: &Gray) -> Option<Vec<Found>> {
+    read_with(img, false)
+}
+
+/// Read with the global-histogram binarizer.
+pub(crate) fn read_gh(img: &Gray) -> Option<Vec<Found>> {
+    read_with(img, true)
+}
+
+fn read_with(img: &Gray, global: bool) -> Option<Vec<Found>> {
+    read_using(img, if global { &READER_GH } else { &READER })
+}
+
+fn read_using(img: &Gray, reader: &'static std::thread::LocalKey<BarcodeReader>) -> Option<Vec<Found>> {
     if img.w == 0 || img.h == 0 {
         return None;
     }
-    let res = READER.with(|r| {
+    let res = reader.with(|r| {
         let iv = ImageView::from_slice(&img.px, img.w as i32, img.h as i32, ImageFormat::Lum)?;
         r.from(iv)
     });
@@ -232,7 +291,43 @@ struct Attempt {
 
 fn attempt(imgs: &[Gray], a: Attempt) -> Option<Vec<Found>> {
     let img = &imgs[a.img];
-    if a.angle == 0 { read(img) } else { read(&rotate(img, a.angle as f64, 255)) }
+    if a.angle == 0 {
+        read(img).and_then(|r| confirm(img, r))
+    } else {
+        let rot = rotate(img, a.angle as f64, 255);
+        read(&rot).and_then(|r| confirm(&rot, r))
+    }
+}
+
+/// Formats whose reads stand on their own: strong checksums or error
+/// correction. EAN/UPC have one check digit (1 garbled read in 10 passes it)
+/// and Code 39 / ITF / Codabar usually none.
+pub(crate) fn trusted(format: &str) -> bool {
+    ["QRCode", "DataMatrix", "PDF417", "Aztec", "Code128", "Code93"]
+        .iter()
+        .any(|f| format.strip_prefix("BarcodeFormat.") == Some(f))
+}
+
+/// Keeps trusted reads; keeps a weak one only if the strict readers (many
+/// agreeing scan lines) read the same text from the same pixels. Used on
+/// every read after the plain ones, where processed or rescanned pixels make
+/// misreads likelier.
+pub(crate) fn confirm(img: &Gray, r: Vec<Found>) -> Option<Vec<Found>> {
+    let (mut good, weak): (Vec<Found>, Vec<Found>) = r.into_iter().partition(|f| trusted(&f.format));
+    if !weak.is_empty() {
+        let has = |o: &Option<Vec<Found>>, t: &str| o.as_ref().is_some_and(|v| v.iter().any(|f| f.text == t));
+        let a = read_using(img, &READER_STRICT);
+        let mut b: Option<Option<Vec<Found>>> = None;
+        for f in weak {
+            let ok = has(&a, &f.text) || has(b.get_or_insert_with(|| read_using(img, &READER_STRICT_GH)), &f.text);
+            if ok {
+                good.push(f);
+            } else {
+                tracing::debug!(text = %f.text, format = %f.format, "unconfirmed read dropped");
+            }
+        }
+    }
+    (!good.is_empty()).then_some(good)
 }
 
 /// Runs `attempts` in parallel and returns the first success *in list order*
@@ -371,6 +466,11 @@ pub fn try_barcode(raw: &[u8], cfg: &Config) -> Result<(Vec<Found>, Option<CropB
             return Ok((r, None));
         }
     }
+    if cfg.hard {
+        if let Some(r) = hard_passes(raw, &base, crop.as_ref().map(|c| c.0), cfg, deadline) {
+            return Ok((r, None));
+        }
+    }
     if let Some((b, c)) = &crop {
         let res = decode_variants(c, cfg, deadline);
         if !res.is_empty() {
@@ -378,4 +478,40 @@ pub fn try_barcode(raw: &[u8], cfg: &Config) -> Result<(Vec<Found>, Option<CropB
         }
     }
     Ok((decode_variants(&base, cfg, deadline), None))
+}
+
+/// Lighting fix, second binarizer and zoomed regions (see `hard.rs`).
+fn hard_passes(raw: &[u8], base: &Gray, located: Option<CropBox>, cfg: &Config, deadline: Option<Instant>) -> Option<Vec<Found>> {
+    let ms = |t: Instant| t.elapsed().as_millis() as u64;
+    let t = Instant::now();
+    let r = crate::hard::global(base, deadline);
+    tracing::debug!(ms = ms(t), hit = r.is_some(), "hard: whole image");
+    if r.is_some() {
+        return r;
+    }
+    let t = Instant::now();
+    let mut boxes = crate::hard::regions(base, cfg.hard_max_regions);
+    // The striped-region detector's box goes first: it targets 1-D codes.
+    if let Some((l, tp, rt, b)) = located {
+        boxes.insert(0, [l, tp, rt, b]);
+        boxes.truncate(cfg.hard_max_regions.max(1));
+    }
+    tracing::debug!(regions = boxes.len(), ms = ms(t), ?boxes, "hard: regions");
+    if boxes.is_empty() || crate::hard::expired(deadline) {
+        return None;
+    }
+    // Zoom from the full-resolution photo when the normal copy lost detail.
+    let full = (cfg.hard_full_res_max > 0
+        && source_longest(raw).is_some_and(|l| l as f64 > base.w.max(base.h) as f64 * 1.3))
+    .then(|| {
+        let t = Instant::now();
+        let f = prep_full(raw, cfg, cfg.hard_full_res_max);
+        tracing::debug!(ms = ms(t), ok = f.is_some(), "hard: full-resolution decode");
+        f
+    })
+    .flatten();
+    let t = Instant::now();
+    let r = crate::hard::zoom(base, full.as_ref(), &boxes, deadline);
+    tracing::debug!(ms = ms(t), hit = r.is_some(), full_res = full.is_some(), "hard: zoom");
+    r
 }

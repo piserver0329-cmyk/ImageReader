@@ -26,6 +26,17 @@ pub struct Config {
     pub decode_time_budget_ms: u64,
     /// Run the blur-tolerant 1-D deblurring pass (DEBLUR=false to disable).
     pub deblur: bool,
+    /// Extra passes for very hard photos (lighting fix, second binarizer,
+    /// zoomed and straightened regions). HARD=false to disable.
+    pub hard: bool,
+    /// Longest side of the full-resolution copy used to zoom into small
+    /// barcodes in big photos (0 = never decode at full resolution).
+    pub hard_full_res_max: usize,
+    /// Candidate regions zoomed into by the hard pass.
+    pub hard_max_regions: usize,
+    /// Time budget for webhook jobs, which nobody waits on: they get longer
+    /// to work on hard images than an interactive /decode.
+    pub webhook_decode_time_budget_ms: u64,
 
     // ---- WhatsApp webhook (POST /webhook) ----
     /// Where results are POSTed (AfterImageProcess).
@@ -87,6 +98,10 @@ impl Config {
             webhook_max_workers: num("WEBHOOK_MAX_WORKERS", 10).max(1),
             webhook_require_api_key: flag("WEBHOOK_REQUIRE_API_KEY", false),
             payload_log_dir: env::var("PAYLOAD_LOG_DIR").unwrap_or_else(|_| "logs".to_string()),
+            hard: flag("HARD", true),
+            hard_full_res_max: num("HARD_FULL_RES_MAX", 6000),
+            hard_max_regions: num("HARD_MAX_REGIONS", 6),
+            webhook_decode_time_budget_ms: num("WEBHOOK_DECODE_TIME_BUDGET_MS", 20000),
             deblur: !matches!(
                 env::var("DEBLUR").unwrap_or_default().to_ascii_lowercase().as_str(),
                 "0" | "false" | "no" | "off"
